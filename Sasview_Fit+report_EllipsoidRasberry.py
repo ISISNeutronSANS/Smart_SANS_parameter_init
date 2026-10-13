@@ -30,6 +30,13 @@ from bumps.names import FitProblem
 from bumps.fitters import fit
 import bumps.dream.state as dream_state
 
+# Import pure-Python starting parameter framework
+from sas_starting_guess import (
+    BasisLibrary,
+    generate_library,
+    get_starting_guess,
+)
+
 # Robust patch for DREAM MCMC state outlier handling with NumPy 2.0+
 _original_mark_outliers = dream_state.MCMCDraw.mark_outliers
 
@@ -59,6 +66,10 @@ DREAM_BURN = 1000
 DREAM_POP = 10
 
 MODEL_NAME = "Ellipsoid_Rasberry"
+
+# Automatic Starting Parameter Guess Framework configuration
+USE_STARTING_GUESS = True
+STARTING_GUESS_LIBRARY_PATH = Path("library_Ellipsoid_Rasberry.h5")
 
 # Fixed parameters
 A_SOLVENT_SLD = 0
@@ -982,6 +993,8 @@ def fit_one_file(
     method: str = FIT_METHOD,
     initial_values: dict[str, float] | None = None,
     two_pass_amoeba: bool = True,
+    library: BasisLibrary | None = None,
+    use_starting_guess: bool = USE_STARTING_GUESS,
     **fitter_options,
 ) -> dict:
     """
@@ -994,6 +1007,42 @@ def fit_one_file(
     For DREAM MCMC, refines all parameters starting from the provided initial_values.
     """
     data, q, measured, uncertainty = load_sasdata(filename)
+
+    # Determine starting parameters
+    current_initial_values = dict(INITIAL_VALUES)
+    if initial_values is not None:
+        current_initial_values.update(initial_values)
+    elif use_starting_guess:
+        print(f"  [Starting Guess] Estimating initial parameters via ANN library + BVLS...")
+        try:
+            fixed_params = {
+                "A_sld": INITIAL_VALUES.get("A_sld", 0.7),
+                "A_sld_solvent": A_SOLVENT_SLD,
+                "B_sld_lg": INITIAL_VALUES.get("B_sld_lg", 0.0),
+                "B_sld_sm": INITIAL_VALUES.get("B_sld_sm", 3.8),
+                "B_sld_solvent": B_SOLVENT_SLD,
+                "B_volfraction_lg": INITIAL_VALUES.get("B_volfraction_lg", 0.7),
+                "B_volfraction_sm": INITIAL_VALUES.get("B_volfraction_sm", 0.05),
+                "B_surface_fraction": INITIAL_VALUES.get("B_surface_fraction", 1.0),
+                "B_penetration": INITIAL_VALUES.get("B_penetration", -0.6),
+                "C_power": C_POWER,
+            }
+            seed_vals, seed_chisq, is_seed = get_starting_guess(
+                q=q,
+                intensity=measured,
+                uncertainty=uncertainty,
+                kernel=kernel,
+                library=library,
+                library_path=STARTING_GUESS_LIBRARY_PATH,
+                fixed_params=fixed_params,
+                fallback_values=INITIAL_VALUES,
+                top_k=50,
+            )
+            current_initial_values.update(seed_vals)
+            status_str = "Selected from library" if is_seed else "Fallback to defaults"
+            print(f"  [Starting Guess] {status_str} (Estimated reduced chi2 = {seed_chisq:.4g})")
+        except Exception as e:
+            print(f"  [Starting Guess] Notice: Could not compute starting guess ({e}). Using default INITIAL_VALUES.")
 
     # Inspect parameter mapping and classifications
     model_probe = Model(kernel)
@@ -1024,7 +1073,7 @@ def fit_one_file(
             kernel=kernel,
             method="amoeba",
             parameter_map=parameter_map,
-            initial_values=initial_values,
+            initial_values=current_initial_values,
             fit_pd=False,
             fixed_pd_value=0.2,
             **fitter_options,
@@ -1091,7 +1140,7 @@ def fit_one_file(
             kernel=kernel,
             method=method,
             parameter_map=parameter_map,
-            initial_values=initial_values,
+            initial_values=current_initial_values,
             fit_pd=True,
             **fitter_options,
         )
@@ -1419,6 +1468,42 @@ def main() -> int:
         print(f"WARNING: Could not inspect model parameters: {error}")
 
     # ========================================================================
+    # Starting Guess Response Library
+    # ========================================================================
+    library = None
+    if USE_STARTING_GUESS:
+        if not STARTING_GUESS_LIBRARY_PATH.exists():
+            print("\nGenerating starting guess basis library...")
+            sampling_grid = {
+                "A_radius_polar": np.logspace(np.log10(300), np.log10(2500), 5),
+                "A_radius_equatorial": np.logspace(np.log10(200), np.log10(1500), 5),
+                "B_radius_lg": np.logspace(np.log10(300), np.log10(1500), 4),
+                "B_radius_sm": np.logspace(np.log10(100), np.log10(600), 4),
+            }
+            fixed_lib = {
+                "A_sld": INITIAL_VALUES.get("A_sld", 0.7),
+                "A_sld_solvent": A_SOLVENT_SLD,
+                "B_sld_lg": INITIAL_VALUES.get("B_sld_lg", 0.0),
+                "B_sld_sm": INITIAL_VALUES.get("B_sld_sm", 3.8),
+                "B_sld_solvent": B_SOLVENT_SLD,
+                "B_volfraction_lg": INITIAL_VALUES.get("B_volfraction_lg", 0.7),
+                "B_volfraction_sm": INITIAL_VALUES.get("B_volfraction_sm", 0.05),
+                "B_surface_fraction": INITIAL_VALUES.get("B_surface_fraction", 1.0),
+                "B_penetration": INITIAL_VALUES.get("B_penetration", -0.6),
+                "C_power": C_POWER,
+            }
+            library = generate_library(
+                kernel_name=MODEL_NAME,
+                output_path=STARTING_GUESS_LIBRARY_PATH,
+                nonlinear_sampling_grid=sampling_grid,
+                fixed_params=fixed_lib,
+                q_points=50,
+            )
+        else:
+            print(f"\nLoading starting guess basis library from {STARTING_GUESS_LIBRARY_PATH}...")
+            library = BasisLibrary(STARTING_GUESS_LIBRARY_PATH)
+
+    # ========================================================================
     # STAGE 1: Minimization Fitting (reports/Sasview)
     # ========================================================================
     print()
@@ -1437,7 +1522,7 @@ def main() -> int:
         print(f"[{index}/{len(data_files)}] [{FIT_METHOD.upper()}] {filename.name}")
 
         try:
-            result = fit_one_file(filename, kernel, method=FIT_METHOD)
+            result = fit_one_file(filename, kernel, method=FIT_METHOD, library=library)
 
             curve_path = write_fit_curve(result, output_dir=OUTPUT_DIR)
             plot_path = write_plot(result, output_dir=OUTPUT_DIR)
