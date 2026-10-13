@@ -11,6 +11,14 @@ Design a pySASA-inspired system which automatically produces starting values for
 
 without model-specific hand tuning.
 
+Any SAS model can be decomposed into:
+
+I(q;n,l) = B(q;n) l
+
+where:
+- n = nonlinear parameters (shape, size, distribution widths, structure-factor parameters)
+- l = linear parameters (scale factors and backgrounds)
+
 ## Core abstraction
 
 Represent every model by:
@@ -90,16 +98,7 @@ This scales to millions of basis states.
 ## Hierarchical search
 
 Stage 1
-coarse morphology classification
-
-sphere
-cylinder
-ellipsoid
-vesicle
-core-shell
-fractal
-lamellar
-etc.
+coarse morphology classification on the constituent kernels in the model
 
 Stage 2
 coarse parameter search

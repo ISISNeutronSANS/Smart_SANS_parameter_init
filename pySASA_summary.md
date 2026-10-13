@@ -7,7 +7,7 @@ The paper introduces a pseudo-automatic SAS fitting strategy based on:
 3. Parallel batch fitting using MPI
 4. Modular implementation called pySASA
 
-The essential insight is that SAS models can be decomposed into:
+The essential insight is that any SAS model can be decomposed into:
 
 I(q;n,l) = B(q;n) l
 
