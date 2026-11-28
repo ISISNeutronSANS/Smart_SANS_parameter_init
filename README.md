@@ -23,7 +23,7 @@ This framework re-engineers those core principles into **pure Python**:
 
 ## 2. Benchmark Results on Experimental Data
 
-Tested against experimental furnace SANS data (`Furnace_Data2026`) using the composite `Ellipsoid_Rasberry` (`ellipsoid + raspberry + power_law`) model:
+Tested against experimental SANS data using the composite `Ellipsoid_Rasberry` (`ellipsoid + raspberry + power_law`) model:
 
 | Metric | Hard-coded Initial Values | Library Seed (This Framework) | Improvement |
 | :--- | :--- | :--- | :--- |
