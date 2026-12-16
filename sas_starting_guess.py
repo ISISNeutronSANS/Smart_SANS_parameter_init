@@ -72,34 +72,49 @@ def extract_fingerprint(
     q_v = q_v[order]
     I_v = I_v[order]
 
-    # Estimate flat background from high-q tail
-    n_tail = max(3, int(len(I_v) * 0.15))
-    tail_vals = I_v[-n_tail:]
-    pos_tail = tail_vals[tail_vals > 0]
-    bkg_est = float(np.percentile(pos_tail, 10)) if len(pos_tail) > 0 else 0.0
+    # Check high-q tail behavior for flat background vs power-law decay
+    n_tail = max(4, int(len(I_v) * 0.15))
+    q_tail = q_v[-n_tail:]
+    I_tail = I_v[-n_tail:]
+    pos_tail = I_tail > 0
+    bkg_est = 0.0
+    if np.sum(pos_tail) >= 3:
+        try:
+            p_tail = np.polyfit(np.log(q_tail[pos_tail]), np.log(I_tail[pos_tail]), 1)
+            # If tail slope is nearly flat (e.g. > -1.0), a flat background is dominating
+            if p_tail[0] > -1.0:
+                bkg_est = float(np.percentile(I_tail[pos_tail], 15))
+        except Exception:
+            pass
 
-    # Cleaned intensity with background removed
     max_I = float(np.max(I_v))
     I_clean = np.maximum(I_v - bkg_est, 1e-6 * max_I if max_I > 0 else 1e-12)
 
     # 1. Low-q Guinier Radius of Gyration: Rg estimate
-    n_low = max(4, int(len(q_v) * 0.25))
-    q_low = q_v[:n_low]
-    I_low = I_clean[:n_low]
+    # Adaptive window: fit ln(I) vs q^2 on points satisfying q * Rg <= 1.3
+    pos_low = (q_v > 0) & (I_v > 0)
+    q_p, I_p = q_v[pos_low], I_v[pos_low]
     try:
-        p_guinier = np.polyfit(q_low**2, np.log(I_low), 1)
-        slope = float(p_guinier[0])  # ~ -Rg^2 / 3
-        rg_est = np.sqrt(max(-3.0 * slope, 1.0))
+        n_init = max(4, min(10, len(q_p) // 4))
+        p_init = np.polyfit(q_p[:n_init]**2, np.log(I_p[:n_init]), 1)
+        rg_est = np.sqrt(max(-3.0 * p_init[0], 1.0))
+        # Refine with dynamic q * Rg <= 1.3 condition
+        mask_guinier = (q_p * rg_est <= 1.3)
+        if np.sum(mask_guinier) >= 4:
+            p_guinier = np.polyfit(q_p[mask_guinier]**2, np.log(I_p[mask_guinier]), 1)
+            if p_guinier[0] < 0:
+                rg_est = np.sqrt(-3.0 * p_guinier[0])
         log_rg = float(np.log10(rg_est))
     except Exception:
         log_rg = 2.5
 
     # 2. High-q Porod Slope: ln(I) vs ln(q)
-    n_high = max(4, int(len(q_v) * 0.25))
-    q_high = q_v[-n_high:]
-    I_high = I_clean[-n_high:]
     try:
-        p_porod = np.polyfit(np.log(q_high), np.log(I_high), 1)
+        n_high = max(4, int(len(q_v) * 0.25))
+        q_high = q_v[-n_high:]
+        I_high = I_clean[-n_high:]
+        pos_high = I_high > 0
+        p_porod = np.polyfit(np.log(q_high[pos_high]), np.log(I_high[pos_high]), 1)
         porod_slope = float(np.clip(p_porod[0], -6.0, 0.0))
     except Exception:
         porod_slope = -4.0
@@ -211,38 +226,51 @@ def solve_bvls(
     uncertainty: np.ndarray,
     lower_bounds: Optional[np.ndarray] = None,
     upper_bounds: Optional[np.ndarray] = None,
+    fixed_intensity: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, np.ndarray, float]:
     """
     Solve bounded linear least squares for the linear parameter vector c:
-        min || W * (measured - basis_matrix @ c) ||_2^2
+        min || W * (measured - fixed_intensity - basis_matrix @ c) ||_2^2
         subject to lower_bounds <= c <= upper_bounds.
 
     Parameters:
-        basis_matrix: shape (N, P), design matrix where each column is a model component basis
+        basis_matrix: shape (N, P), design matrix where each column is a free model component basis
         measured: shape (N,), experimental intensity
         uncertainty: shape (N,), standard error of intensity
         lower_bounds: shape (P,), lower bounds for linear parameters (default: 0)
         upper_bounds: shape (P,), upper bounds for linear parameters (default: +inf)
+        fixed_intensity: shape (N,), fixed intensity offset from fixed model components
 
     Returns:
         c_opt: optimal linear parameters, shape (P,)
-        fitted_intensity: basis_matrix @ c_opt, shape (N,)
+        fitted_intensity: basis_matrix @ c_opt + fixed_intensity, shape (N,)
         reduced_chisq: reduced chi-squared of the fit
     """
-    N, P = basis_matrix.shape
+    N = len(measured)
+    P = basis_matrix.shape[1] if basis_matrix.ndim == 2 else 0
     w = 1.0 / np.maximum(uncertainty, 1e-12)
-    w_B = w[:, None] * basis_matrix
-    w_y = w * measured
 
-    if lower_bounds is None:
-        lower_bounds = np.zeros(P, dtype=float)
-    if upper_bounds is None:
-        upper_bounds = np.full(P, np.inf, dtype=float)
+    if fixed_intensity is not None:
+        y_target = measured - fixed_intensity
+    else:
+        y_target = measured
 
-    # Scipy's lsq_linear solves BVLS in pure Python / Fortran-free SciPy
-    res = lsq_linear(w_B, w_y, bounds=(lower_bounds, upper_bounds), method="bvls")
-    c_opt = res.x
-    fitted_intensity = basis_matrix @ c_opt
+    if P > 0:
+        w_B = w[:, None] * basis_matrix
+        w_y = w * y_target
+
+        if lower_bounds is None:
+            lower_bounds = np.zeros(P, dtype=float)
+        if upper_bounds is None:
+            upper_bounds = np.full(P, np.inf, dtype=float)
+
+        res = lsq_linear(w_B, w_y, bounds=(lower_bounds, upper_bounds), method="bvls")
+        c_opt = res.x
+        fitted_intensity = (basis_matrix @ c_opt) + (fixed_intensity if fixed_intensity is not None else 0.0)
+    else:
+        c_opt = np.array([], dtype=float)
+        fitted_intensity = fixed_intensity if fixed_intensity is not None else np.zeros_like(measured)
+
     residuals = (measured - fitted_intensity) * w
     dof = max(N - P, 1)
     reduced_chisq = float(np.sum(residuals**2) / dof)
@@ -259,22 +287,23 @@ def construct_basis_matrix(
     kernel,
     nonlinear_values: Dict[str, float],
     fixed_values: Optional[Dict[str, float]] = None,
-) -> Tuple[np.ndarray, List[str]]:
+    return_fixed: bool = False,
+) -> Union[Tuple[np.ndarray, List[str]], Tuple[np.ndarray, List[str], np.ndarray]]:
     """
     Construct the design matrix B(q) for any sasmodels kernel given nonlinear values.
 
-    For mixture models (e.g. A + B + C + background), columns are:
-        - b_A(q) = Model(A_scale=1, others=0)
-        - b_B(q) = Model(B_scale=1, others=0)
-        - b_C(q) = Model(C_scale=1, others=0) or analytical power law
-        - b_bkg(q) = 1.0
-    For single models:
-        - b_model(q) = Model(scale=1, background=0)
-        - b_bkg(q) = 1.0
+    Parameters:
+        q: 1D array of scattering vectors
+        kernel: sasmodels Model or Kernel object
+        nonlinear_values: Dict of nonlinear parameter values (radii, distribution widths, etc.)
+        fixed_values: Dict of fixed parameters (SLDs, fixed scales, fixed backgrounds)
+        return_fixed: If True, also returns the fixed intensity contribution vector I_fixed
 
     Returns:
-        B: shape (len(q), P) design matrix
-        col_names: list of corresponding linear parameter names
+        If return_fixed is False:
+            (B, col_names)
+        If return_fixed is True:
+            (B, col_names, I_fixed)
     """
     data = empty_data1D(q)
     direct = DirectModel(data, kernel)
@@ -292,29 +321,51 @@ def construct_basis_matrix(
         if resolved is not None:
             base_params[resolved] = float(v)
 
+    # Ensure polydispersity integration is activated if any _pd parameter > 0
+    for k in list(base_params.keys()):
+        if k.endswith("_pd") and base_params[k] > 0:
+            pd_base = k[:-3]
+            pd_n_param = resolve_parameter_name(f"{pd_base}_pd_n", available)
+            if pd_n_param is not None and pd_n_param not in base_params:
+                base_params[pd_n_param] = 35.0
+
     # Detect multi-component structure (e.g., A_scale, B_scale, C_scale)
     comp_scales = [p for p in available if "_" in p and p.endswith("_scale")]
     component_scales = sorted(comp_scales) if comp_scales else (["scale"] if "scale" in available else [])
-    col_names = []
-    columns = []
+
+    free_cols = []
+    free_names = []
+    I_fixed = np.zeros_like(q)
+
+    # Check background parameter
+    bkg_name = resolve_parameter_name("background", available)
+    bkg_is_fixed = (
+        bkg_name is not None
+        and bkg_name in base_params
+        and fixed_values is not None
+        and any(resolve_parameter_name(k, available) == bkg_name for k in fixed_values)
+    )
 
     if comp_scales:
         # Multi-component model: evaluate each component individually
         for comp_scale in component_scales:
+            is_fixed = (
+                fixed_values is not None
+                and any(resolve_parameter_name(k, available) == comp_scale for k in fixed_values)
+            )
+
             eval_params = dict(base_params)
-            # Set all scale parameters to 0
             for s in component_scales:
                 eval_params[s] = 0.0
-            if "background" in available:
-                eval_params["background"] = 0.0
+            if bkg_name and bkg_name in available:
+                eval_params[bkg_name] = 0.0
 
-            # Turn on only this component's scale to 1.0
             eval_params[comp_scale] = 1.0
 
-            # Special case for power law component if analytical
+            # Analytical power law check for arbitrary component prefixes
             comp_prefix = comp_scale.replace("scale", "")
             power_param = resolve_parameter_name(f"{comp_prefix}power", available)
-            if comp_scale == "C_scale" and power_param is not None and power_param in base_params:
+            if power_param is not None and power_param in base_params:
                 power_val = base_params.get(power_param, 4.0)
                 col = q ** (-float(power_val))
             else:
@@ -323,28 +374,57 @@ def construct_basis_matrix(
                 except Exception:
                     col = np.zeros_like(q)
 
-            columns.append(col)
-            col_names.append(comp_scale)
+            if is_fixed:
+                fixed_val = float(base_params.get(comp_scale, 1.0))
+                I_fixed += fixed_val * col
+            else:
+                free_cols.append(col)
+                free_names.append(comp_scale)
 
     else:
         # Single component model
+        scale_name = resolve_parameter_name("scale", available)
+        scale_is_fixed = (
+            scale_name is not None
+            and fixed_values is not None
+            and any(resolve_parameter_name(k, available) == scale_name for k in fixed_values)
+        )
+
         eval_params = dict(base_params)
-        eval_params["scale"] = 1.0
-        if "background" in available:
-            eval_params["background"] = 0.0
+        if scale_name and scale_name in available:
+            eval_params[scale_name] = 1.0
+        if bkg_name and bkg_name in available:
+            eval_params[bkg_name] = 0.0
+
         try:
             col = direct(**eval_params)
         except Exception:
             col = np.zeros_like(q)
-        columns.append(col)
-        col_names.append("scale")
 
-    # Add background column: constant 1.0
-    columns.append(np.ones_like(q))
-    col_names.append("background")
+        if scale_is_fixed:
+            fixed_val = float(base_params.get(scale_name, 1.0))
+            I_fixed += fixed_val * col
+        else:
+            free_cols.append(col)
+            free_names.append("scale")
 
-    B = np.column_stack(columns)
-    return B, col_names
+    # Add background
+    if bkg_name and bkg_name in available:
+        if bkg_is_fixed:
+            bkg_val = float(base_params.get(bkg_name, 0.0))
+            I_fixed += bkg_val * np.ones_like(q)
+        else:
+            free_cols.append(np.ones_like(q))
+            free_names.append("background")
+
+    if free_cols:
+        B = np.column_stack(free_cols)
+    else:
+        B = np.empty((len(q), 0), dtype=float)
+
+    if return_fixed:
+        return B, free_names, I_fixed
+    return B, free_names
 
 
 # ============================================================================
@@ -353,7 +433,7 @@ def construct_basis_matrix(
 
 class BasisLibrary:
     """
-    Manages an offline response library stored in HDF5 with a KDTree feature index.
+    Manages an offline response library stored in HDF5 with a standardized KDTree feature index.
     """
 
     def __init__(self, h5_path: Union[str, Path]):
@@ -362,6 +442,9 @@ class BasisLibrary:
         self.param_names: List[str] = []
         self.param_values: Optional[np.ndarray] = None
         self.features: Optional[np.ndarray] = None
+        self.feature_means: Optional[np.ndarray] = None
+        self.feature_stds: Optional[np.ndarray] = None
+        self.standardized_features: Optional[np.ndarray] = None
         self.tree: Optional[KDTree] = None
         self.metadata: Dict[str, Any] = {}
 
@@ -369,7 +452,7 @@ class BasisLibrary:
             self.load()
 
     def load(self) -> None:
-        """Load library data and initialize the KDTree index."""
+        """Load library data and initialize the standardized KDTree index."""
         with h5py.File(self.h5_path, "r") as h5:
             self.q_grid = np.asarray(h5["q_grid"], dtype=float)
             self.param_names = [name.decode("utf-8") if isinstance(name, bytes) else str(name)
@@ -381,21 +464,31 @@ class BasisLibrary:
             for k in h5.attrs:
                 self.metadata[k] = h5.attrs[k]
 
-        # Build KDTree index for fast O(log N) ANN query
-        self.tree = KDTree(self.features)
+            # Standardized feature scalers
+            if "feature_means" in h5 and "feature_stds" in h5:
+                self.feature_means = np.asarray(h5["feature_means"], dtype=float)
+                self.feature_stds = np.maximum(np.asarray(h5["feature_stds"], dtype=float), 0.1)
+            else:
+                self.feature_means = np.mean(self.features, axis=0)
+                self.feature_stds = np.maximum(np.std(self.features, axis=0), 0.1)
+
+        # Build KDTree index on standardized features for scale-invariant query
+        self.standardized_features = (self.features - self.feature_means) / self.feature_stds
+        self.tree = KDTree(self.standardized_features)
 
     def query(self, query_fingerprint: np.ndarray, top_k: int = 50) -> Tuple[np.ndarray, np.ndarray]:
         """
-        Query the nearest library candidates for a given fingerprint.
+        Query the nearest library candidates for a given fingerprint using standardized distance.
 
         Returns:
-            distances: array of Euclidean distances in feature space
+            distances: array of standardized Euclidean distances in feature space
             indices: array of indices into param_values
         """
         if self.tree is None:
             raise RuntimeError("Library is not loaded or indexed.")
         k = min(top_k, len(self.param_values))
-        distances, indices = self.tree.query(query_fingerprint, k=k)
+        std_query = (query_fingerprint - self.feature_means) / self.feature_stds
+        distances, indices = self.tree.query(std_query, k=k)
         if np.ndim(indices) == 0:
             indices = np.array([indices])
             distances = np.array([distances])
@@ -421,10 +514,10 @@ def generate_library(
     Generate an offline response library and save to HDF5.
 
     Parameters:
-        kernel_name: Name of sasmodels model (e.g. 'Ellipsoid_Rasberry')
+        kernel_name: Name of sasmodels model (e.g. 'Ellipsoid_Rasberry' or 'sphere')
         output_path: Path to target .h5 file
         nonlinear_sampling_grid: Dict mapping param_name -> 1D array of values to sample
-        fixed_params: Dict of fixed parameters (SLDs, power law exponent, etc.)
+        fixed_params: Dict of fixed parameters (SLDs, power law exponent, fixed scales, etc.)
         q_min: Minimum q for canonical grid
         q_max: Maximum q for canonical grid
         q_points: Number of points in canonical log-spaced q grid
@@ -477,6 +570,9 @@ def generate_library(
     param_values_arr = np.asarray(valid_param_values, dtype=float)
     features_arr = np.asarray(features_list, dtype=float)
 
+    feature_means = np.mean(features_arr, axis=0)
+    feature_stds = np.maximum(np.std(features_arr, axis=0), 0.1)
+
     print(f"Computed {len(param_values_arr)} valid basis responses. Writing HDF5...")
 
     with h5py.File(output_path, "w") as h5:
@@ -487,6 +583,8 @@ def generate_library(
         h5.create_dataset("param_names", data=[name.encode("utf-8") for name in param_names])
         h5.create_dataset("param_values", data=param_values_arr, compression="gzip")
         h5.create_dataset("features", data=features_arr, compression="gzip")
+        h5.create_dataset("feature_means", data=feature_means)
+        h5.create_dataset("feature_stds", data=feature_stds)
 
     print(f"Library saved to: {output_path}")
     return BasisLibrary(output_path)
@@ -513,9 +611,10 @@ def get_starting_guess(
 
     Algorithm:
       1. Extract physical fingerprint from measured data (q, I).
-      2. Query library KDTree for top_k nearest candidates.
+      2. Query library KDTree for top_k nearest candidates in standardized feature space.
       3. For each candidate, evaluate design matrix B(q) on measured q points.
-      4. Solve linear parameters (scales, background) instantaneously via BVLS.
+      4. Solve free linear parameters (scales, background) instantaneously via BVLS
+         accounting for fixed model components.
       5. Rank candidates by reduced chi-squared.
       6. Return best parameters (both nonlinear and linear).
 
@@ -546,12 +645,18 @@ def get_starting_guess(
     for idx in indices:
         candidate_nl = library.get_candidate_params(idx)
         try:
-            B, col_names = construct_basis_matrix(q, kernel, candidate_nl, fixed_params)
-            c_opt, _, red_chi2 = solve_bvls(B, intensity, uncertainty)
+            B, col_names, I_fixed = construct_basis_matrix(
+                q, kernel, candidate_nl, fixed_params, return_fixed=True
+            )
+            c_opt, _, red_chi2 = solve_bvls(
+                B, intensity, uncertainty, fixed_intensity=I_fixed
+            )
 
             if red_chi2 < best_chisq:
                 best_chisq = red_chi2
                 best_params = dict(candidate_nl)
+                if fixed_params:
+                    best_params.update(fixed_params)
                 for col_name, c_val in zip(col_names, c_opt):
                     best_params[col_name] = float(c_val)
         except Exception:

@@ -11,6 +11,7 @@ Run:
 
 from __future__ import annotations
 
+import argparse
 import csv
 import sys
 from pathlib import Path
@@ -727,8 +728,8 @@ def load_sasdata(filename: Path):
     if getattr(data, "dy", None) is not None:
         uncertainty = np.asarray(data.dy, dtype=float)
     else:
-        # Fallback uncertainty for data files without error values.
-        uncertainty = np.sqrt(np.maximum(np.abs(intensity), 1.0))
+        # Fallback uncertainty for data files without error values: 5% relative uncertainty
+        uncertainty = np.maximum(0.05 * np.abs(intensity), 1e-4)
 
     valid = (
         np.isfinite(q)
@@ -1424,39 +1425,59 @@ def write_summary(results: list[dict], output_dir: Path | None = None) -> Path:
 # ============================================================================
 
 def main() -> int:
-    if not DATA_DIR.exists():
-        print(f"ERROR: Data directory does not exist: {DATA_DIR}")
+    parser = argparse.ArgumentParser(description="Batch fit 1D SAS data with SasView/sasmodels and BUMPS")
+    default_data = DATA_DIR if DATA_DIR.exists() else Path("./tests/fixtures/data")
+    parser.add_argument("--data-dir", type=Path, default=default_data, help="Path to directory containing input SAS data files")
+    parser.add_argument("--output-dir", type=Path, default=OUTPUT_DIR, help="Path to directory for Stage 1 reports")
+    parser.add_argument("--dream-output-dir", type=Path, default=DREAM_OUTPUT_DIR, help="Path to directory for DREAM reports")
+    parser.add_argument("--model", type=str, default=MODEL_NAME, help="Model name or composite expression")
+    parser.add_argument("--fit-method", type=str, default=FIT_METHOD, choices=["amoeba", "lm"], help="Stage 1 optimizer")
+    parser.add_argument("--steps", type=int, default=None, help="Maximum optimizer steps/iterations")
+    parser.add_argument("--skip-dream", action="store_true", help="Skip Stage 2 DREAM MCMC sampling")
+    args = parser.parse_args()
+
+    data_dir = args.data_dir
+    output_dir = args.output_dir
+    dream_output_dir = args.dream_output_dir
+    model_name = args.model
+    fit_method = args.fit_method
+    skip_dream = args.skip_dream
+    opt_kwargs = {}
+    if args.steps is not None:
+        opt_kwargs["steps"] = args.steps
+
+    if not data_dir.exists():
+        print(f"ERROR: Data directory does not exist: {data_dir}")
         return 1
 
-    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-    DREAM_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    if not skip_dream:
+        dream_output_dir.mkdir(parents=True, exist_ok=True)
 
     data_files = sorted(
         path
-        for path in DATA_DIR.iterdir()
+        for path in data_dir.iterdir()
         if path.is_file()
         and path.suffix.lower() in SUPPORTED_EXTENSIONS
     )
 
     if not data_files:
-        print(f"ERROR: No supported data files found in {DATA_DIR}")
+        print(f"ERROR: No supported data files found in {data_dir}")
         return 1
 
     print(f"Found {len(data_files)} data files.")
-    print(f"Loading custom model: {MODEL_NAME}")
+    print(f"Loading model: {model_name}")
 
     try:
-        kernel = load_model(MODEL_NAME)
+        kernel = load_model(model_name)
     except Exception as error:
-        print("ERROR: Could not load the custom sasmodels plugin.")
-        print(f"Model: {MODEL_NAME}")
-        print(f"Details: {error}")
-        print()
-        print(
-            "Check that the custom model is installed in sasview_env or "
-            "that its directory is included in PYTHONPATH."
-        )
-        return 1
+        if model_name == "Ellipsoid_Rasberry":
+            print("Notice: 'Ellipsoid_Rasberry' plugin not found; loading standard composite 'ellipsoid+raspberry+power_law'...")
+            kernel = load_model("ellipsoid+raspberry+power_law")
+        else:
+            print(f"ERROR: Could not load sasmodels kernel: {model_name}")
+            print(f"Details: {error}")
+            return 1
 
     # Print model parameters before processing data.
     try:
@@ -1504,12 +1525,12 @@ def main() -> int:
             library = BasisLibrary(STARTING_GUESS_LIBRARY_PATH)
 
     # ========================================================================
-    # STAGE 1: Minimization Fitting (reports/Sasview)
+    # STAGE 1: Minimization Fitting
     # ========================================================================
     print()
     print("=" * 70)
-    print(f"STAGE 1: {FIT_METHOD.upper()} BATCH FITTING (reports/Sasview)")
-    if FIT_METHOD.lower() == "amoeba":
+    print(f"STAGE 1: {fit_method.upper()} BATCH FITTING ({output_dir})")
+    if fit_method.lower() == "amoeba":
         print("Strategy: 2-stage fit (Pass 1: pd fixed to 0.2 -> Pass 2: refine all)")
     print("=" * 70)
 
@@ -1519,13 +1540,13 @@ def main() -> int:
 
     for index, filename in enumerate(data_files, start=1):
         print()
-        print(f"[{index}/{len(data_files)}] [{FIT_METHOD.upper()}] {filename.name}")
+        print(f"[{index}/{len(data_files)}] [{fit_method.upper()}] {filename.name}")
 
         try:
-            result = fit_one_file(filename, kernel, method=FIT_METHOD, library=library)
+            result = fit_one_file(filename, kernel, method=fit_method, library=library, **opt_kwargs)
 
-            curve_path = write_fit_curve(result, output_dir=OUTPUT_DIR)
-            plot_path = write_plot(result, output_dir=OUTPUT_DIR)
+            curve_path = write_fit_curve(result, output_dir=output_dir)
+            plot_path = write_plot(result, output_dir=output_dir)
 
             stage1_results.append(result)
             stage1_opt_results[filename.name] = result
@@ -1551,16 +1572,16 @@ def main() -> int:
                 "error": str(error),
             })
 
-    summary_path_stage1 = write_summary(stage1_results, output_dir=OUTPUT_DIR)
+    summary_path_stage1 = write_summary(stage1_results, output_dir=output_dir)
 
     print()
     print("=" * 70)
-    print(f"STAGE 1 ({FIT_METHOD.upper()}) COMPLETE")
+    print(f"STAGE 1 ({fit_method.upper()}) COMPLETE")
     print("=" * 70)
     print(f"Total files:       {len(data_files)}")
     print(f"Successful fits:   {successful_stage1}")
     print(f"Failed fits:       {len(data_files) - successful_stage1}")
-    print(f"Output directory:  {OUTPUT_DIR}")
+    print(f"Output directory:  {output_dir}")
     print(f"Summary CSV:       {summary_path_stage1}")
     print("=" * 70)
 
@@ -1568,6 +1589,13 @@ def main() -> int:
     # STAGE 2: DREAM MCMC Sampling (reports/Sasview_Dream)
     # Uses Stage 1 fit results as starting parameters
     # ========================================================================
+    if skip_dream:
+        print()
+        print("=" * 70)
+        print("STAGE 2: DREAM BATCH MCMC SAMPLING SKIPPED (--skip-dream)")
+        print("=" * 70)
+        return 0
+
     print()
     print("=" * 70)
     print("STAGE 2: DREAM BATCH MCMC SAMPLING (reports/Sasview_Dream)")
